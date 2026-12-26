@@ -49,6 +49,8 @@ def _bmm_kernel(
 ):
     """Batched GEMM: (B, M, K) x (B, K, N) -> (B, M, N)"""
     pid_b = tl.program_id(0)
+    if A_LARGE or B_LARGE or C_LARGE:
+        pid_b = pid_b.to(tl.int64)
     pid = tl.program_id(1)
     if pid_b >= B:
         return

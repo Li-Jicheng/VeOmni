@@ -31,6 +31,7 @@ from tests.models.compare import (
     eager_ops_config,
 )
 from tests.models.tiny_configs import tiny_deepseek_v3_config as _tiny_config
+from veomni.utils.device import IS_CUDA_AVAILABLE
 
 
 def _dsv3_cls():
@@ -107,3 +108,56 @@ def test_deepseek_v3_registry_installs_checkpoint_hooks():
         model_cls = get_model_class(_tiny_config(architecture))
         assert callable(model_cls._create_checkpoint_tensor_converter)
         assert callable(model_cls._convert_fqn_to_index_mapping)
+
+
+@pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="Triton bmm needs a CUDA device")
+def test_triton_bmm_batch_offset_above_int32():
+    """The batch base pointer must stay positive past 2**31 elements."""
+    pytest.importorskip("triton")
+    torch.cuda.empty_cache()
+    if torch.cuda.mem_get_info()[0] < 9 * 2**30:
+        pytest.skip("Requires 9 GiB free for the large-address regression")
+
+    from veomni.models.transformers.deepseek_v3.triton_bmm import _bmm_kernel
+
+    batch, m, k, n = 3, 1, 1, 1
+    stride_ab = 1 << 30
+    base_offset = 1 << 31
+    fixed_offset = 1 << 32
+    # The view starts at 2**31 and its last batch is 2**31 elements further.
+    # Only 2**32 elements make both the wrapped and the int64 address readable.
+    buf = torch.empty(fixed_offset + 8, dtype=torch.bfloat16, device="cuda")
+    buf[0] = 7  # int32-wrapped batch address
+    buf[base_offset] = 3
+    buf[base_offset + stride_ab] = 4
+    buf[fixed_offset] = 9  # int64 batch address
+    a = buf[base_offset:].as_strided((batch, m, k), (stride_ab, 1, 1))
+    b = torch.ones((batch, k, n), dtype=torch.bfloat16, device="cuda")
+    c = torch.empty((batch, m, n), dtype=torch.bfloat16, device="cuda")
+
+    _bmm_kernel[(batch, 1)](
+        a,
+        b,
+        c,
+        batch,
+        m,
+        n,
+        k,
+        a.stride(0),
+        a.stride(1),
+        a.stride(2),
+        b.stride(0),
+        b.stride(1),
+        b.stride(2),
+        c.stride(0),
+        c.stride(1),
+        c.stride(2),
+        BLOCK_SIZE_M=16,
+        BLOCK_SIZE_N=16,
+        BLOCK_SIZE_K=16,
+        A_LARGE=True,
+        B_LARGE=False,
+        C_LARGE=False,
+    )
+
+    assert c.flatten().tolist() == [3.0, 4.0, 9.0]
